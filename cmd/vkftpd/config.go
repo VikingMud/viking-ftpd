@@ -1,12 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/mmcdole/viking-ftpd/pkg/logging"
 )
 
 // Config holds the FTP server configuration
@@ -20,7 +24,7 @@ type Config struct {
 	HomePattern    string `json:"home_pattern"`    // Pattern for user home directories (e.g., "players/%s")
 
 	// Transfer settings
-	PasvPortRange [2]int `json:"pasv_port_range"` // Range of ports for passive mode transfers
+	PasvPortRange []int  `json:"pasv_port_range"` // Range of ports for passive mode transfers
 	PasvAddress   string `json:"pasv_address"`    // Public IP for passive mode connections
 	PasvIPVerify  bool   `json:"pasv_ip_verify"`  // Whether to verify data connection IPs
 
@@ -52,105 +56,130 @@ type Config struct {
 	StatusDir string `json:"status_dir"` // Directory for status files (last_start, running, last_stop)
 }
 
-// LoadConfig loads configuration from a JSON file
+// LoadConfig publishes the new configuration only after validation succeeds.
 func LoadConfig(path string, config *Config) error {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return fmt.Errorf("resolving config path: %w", err)
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return fmt.Errorf("reading config file: %w", err)
 	}
 
-	// Default before decoding so explicit zero disables either cache.
-	config.CharacterCacheTime = 60
-	config.AccessCacheTime = 60
-	if err := json.Unmarshal(data, config); err != nil {
+	// Set defaults before decoding so explicit zero can disable either cache.
+	cfg := Config{
+		Port:               2121,
+		PasvPortRange:      []int{50000, 50100},
+		CharacterCacheTime: 60,
+		AccessCacheTime:    60,
+		MaxLogSize:         1000000,
+		LogVerifyInterval:  45,
+		LogLevel:           string(logging.LogLevelInfo),
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&cfg); err != nil {
 		return fmt.Errorf("parsing config file: %w", err)
 	}
-
-	// Convert relative paths to absolute paths based on config file location
-	configDir := filepath.Dir(path)
-	if !filepath.IsAbs(config.FTPRootDir) {
-		config.FTPRootDir = filepath.Join(configDir, config.FTPRootDir)
-	}
-	if !filepath.IsAbs(config.CharacterDirPath) {
-		config.CharacterDirPath = filepath.Join(configDir, config.CharacterDirPath)
-	}
-	if !filepath.IsAbs(config.AccessFilePath) {
-		config.AccessFilePath = filepath.Join(configDir, config.AccessFilePath)
+	if err := decoder.Decode(new(json.RawMessage)); err != io.EOF {
+		return fmt.Errorf("config file must contain a single JSON object")
 	}
 
-	// Only convert log paths to absolute if they are specified and not absolute
-	if config.AccessLogPath != "" && !filepath.IsAbs(config.AccessLogPath) {
-		config.AccessLogPath = filepath.Join(configDir, config.AccessLogPath)
+	// Preserve the existing zero-as-default behavior for connection settings.
+	if cfg.MaxConnections == 0 {
+		cfg.MaxConnections = 10
 	}
-	if config.AppLogPath != "" && !filepath.IsAbs(config.AppLogPath) {
-		config.AppLogPath = filepath.Join(configDir, config.AppLogPath)
+	if cfg.IdleTimeout == 0 {
+		cfg.IdleTimeout = 300
 	}
-
-	// Convert status directory to absolute if specified and not absolute
-	if config.StatusDir != "" && !filepath.IsAbs(config.StatusDir) {
-		config.StatusDir = filepath.Join(configDir, config.StatusDir)
-	}
-
-	// Convert TLS paths to absolute if specified and not absolute
-	if config.TLSCertFile != "" && !filepath.IsAbs(config.TLSCertFile) {
-		config.TLSCertFile = filepath.Join(configDir, config.TLSCertFile)
-	}
-	if config.TLSKeyFile != "" && !filepath.IsAbs(config.TLSKeyFile) {
-		config.TLSKeyFile = filepath.Join(configDir, config.TLSKeyFile)
-	}
-
-	// SFTP defaults (only when enabled via sftp_port)
-	if config.SFTPPort != 0 {
-		if config.SFTPListenAddr == "" {
-			config.SFTPListenAddr = config.ListenAddr
+	if cfg.SFTPPort != 0 {
+		if cfg.SFTPListenAddr == "" {
+			cfg.SFTPListenAddr = cfg.ListenAddr
 		}
-		if config.SSHHostKeyFile == "" {
-			config.SSHHostKeyFile = filepath.Join(configDir, "vkftpd_host_key")
-		} else if !filepath.IsAbs(config.SSHHostKeyFile) {
-			config.SSHHostKeyFile = filepath.Join(configDir, config.SSHHostKeyFile)
+		if cfg.SSHHostKeyFile == "" {
+			cfg.SSHHostKeyFile = "vkftpd_host_key"
 		}
 	}
 
-	// Set defaults for optional settings
-	if config.Port == 0 {
-		config.Port = 2121
+	dir := filepath.Dir(path)
+	for _, name := range []*string{
+		&cfg.FTPRootDir, &cfg.CharacterDirPath, &cfg.AccessFilePath,
+		&cfg.AccessLogPath, &cfg.AppLogPath, &cfg.StatusDir,
+		&cfg.TLSCertFile, &cfg.TLSKeyFile, &cfg.SSHHostKeyFile,
+	} {
+		if *name != "" && !filepath.IsAbs(*name) {
+			*name = filepath.Join(dir, *name)
+		}
 	}
-	if config.PasvPortRange[0] == 0 {
-		config.PasvPortRange[0] = 50000
+	if err := cfg.Validate(); err != nil {
+		return err
 	}
-	if config.PasvPortRange[1] == 0 {
-		config.PasvPortRange[1] = 50100
+	*config = cfg
+	return nil
+}
+
+// Validate checks resolved settings before logging or listeners start.
+func (c *Config) Validate() error {
+	if c.Port < 1 || c.Port > 65535 {
+		return fmt.Errorf("port must be between 1 and 65535, got %d", c.Port)
 	}
-	if config.MaxConnections == 0 {
-		config.MaxConnections = 10
+	if c.SFTPPort < 0 || c.SFTPPort > 65535 {
+		return fmt.Errorf("sftp_port must be zero or between 1 and 65535, got %d", c.SFTPPort)
 	}
-	if config.IdleTimeout == 0 {
-		config.IdleTimeout = 300 // 5 minutes
+	if r := c.PasvPortRange; len(r) != 2 || r[0] < 1 || r[1] > 65535 || r[0] > r[1] {
+		return fmt.Errorf("pasv_port_range must contain two ascending ports within 1–65535, got %v", r)
 	}
-	if config.CharacterCacheTime < 0 || int64(config.CharacterCacheTime) > math.MaxInt64/int64(time.Second) {
-		return fmt.Errorf("character_cache_time must be a nonnegative duration in seconds")
+	// Both servers use int32 active connection counters.
+	if c.MaxConnections < 0 || c.MaxConnections > math.MaxInt32 {
+		return fmt.Errorf("max_connections must be between 0 and %d", math.MaxInt32)
 	}
-	if config.AccessCacheTime < 0 || int64(config.AccessCacheTime) > math.MaxInt64/int64(time.Second) {
-		return fmt.Errorf("access_cache_time must be a nonnegative duration in seconds")
+	const maxSeconds = math.MaxInt64 / int64(time.Second)
+	if c.IdleTimeout < 0 || int64(c.IdleTimeout) > maxSeconds {
+		return fmt.Errorf("idle_timeout must be between 0 and %d seconds", maxSeconds)
 	}
-	if config.MaxLogSize == 0 {
-		config.MaxLogSize = 1000000 // 1 MB, matching MUD's MAX_LOG_SIZE
+	if c.CharacterCacheTime < 0 || int64(c.CharacterCacheTime) > maxSeconds {
+		return fmt.Errorf("character_cache_time must be between 0 and %d seconds", maxSeconds)
 	}
-	if config.LogVerifyInterval == 0 {
-		config.LogVerifyInterval = 45 // 45 seconds
+	if c.AccessCacheTime < 0 || int64(c.AccessCacheTime) > maxSeconds {
+		return fmt.Errorf("access_cache_time must be between 0 and %d seconds", maxSeconds)
+	}
+	if c.MaxLogSize <= 0 {
+		return fmt.Errorf("max_log_size must be positive")
+	}
+	if c.LogVerifyInterval <= 0 || int64(c.LogVerifyInterval) > maxSeconds {
+		return fmt.Errorf("log_verify_interval must be between 1 and %d seconds", maxSeconds)
+	}
+	switch logging.LogLevel(c.LogLevel) {
+	case logging.LogLevelDebug, logging.LogLevelInfo, logging.LogLevelWarn, logging.LogLevelError, logging.LogLevelPanic:
+	default:
+		return fmt.Errorf("log_level must be debug, info, warn, error, or panic, got %q", c.LogLevel)
+	}
+	if (c.TLSCertFile == "") != (c.TLSKeyFile == "") {
+		return fmt.Errorf("tls_cert_file and tls_key_file must be specified together")
 	}
 
-	// Validate ranges after defaults are applied
-	if config.SFTPPort != 0 && (config.SFTPPort < 1 || config.SFTPPort > 65535) {
-		return fmt.Errorf("sftp_port must be between 1 and 65535, got %d", config.SFTPPort)
+	for _, field := range []struct {
+		name, path string
+		directory  bool
+	}{
+		{"ftp_root_dir", c.FTPRootDir, true},
+		{"character_dir_path", c.CharacterDirPath, true},
+		{"access_file_path", c.AccessFilePath, false},
+	} {
+		if field.path == "" {
+			return fmt.Errorf("%s is required", field.name)
+		}
+		info, err := os.Stat(field.path)
+		if err != nil {
+			return fmt.Errorf("%s: %w", field.name, err)
+		}
+		if field.directory && !info.IsDir() {
+			return fmt.Errorf("%s must be a directory, got %q", field.name, field.path)
+		}
+		if !field.directory && !info.Mode().IsRegular() {
+			return fmt.Errorf("%s must be a regular file, got %q", field.name, field.path)
+		}
 	}
-	if config.IdleTimeout < 0 {
-		return fmt.Errorf("idle_timeout must not be negative, got %d", config.IdleTimeout)
-	}
-	if config.PasvPortRange[0] < 1 || config.PasvPortRange[1] > 65535 || config.PasvPortRange[0] > config.PasvPortRange[1] {
-		return fmt.Errorf("pasv_port_range must be an ascending range within 1-65535, got [%d, %d]",
-			config.PasvPortRange[0], config.PasvPortRange[1])
-	}
-
 	return nil
 }

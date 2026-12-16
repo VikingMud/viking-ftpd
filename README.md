@@ -26,7 +26,11 @@ To start the server with your configuration:
 
 ## Configuration
 
-Create a configuration file in JSON format. Example:
+Use a single JSON object. The daemon rejects unknown fields at startup and resolves relative paths from the configuration file’s directory. The FTP root and character directory must already exist, and the access map must be a regular file.
+
+Omit optional settings to use their defaults. Explicit zero disables either cache or SFTP and selects the default for `max_connections` and `idle_timeout`. The FTP port, passive ports, `max_log_size`, and `log_verify_interval` must be positive.
+
+Example configuration
 
 ```json
 {
@@ -59,7 +63,7 @@ Create a configuration file in JSON format. Example:
 ### Network Settings
 - `listen_addr`: Address to listen on (e.g., "0.0.0.0" for all interfaces)
 - `port`: Port to listen on (default: 2121)
-- `pasv_port_range`: Range of ports for passive mode (default: [50000, 50100])
+- `pasv_port_range`: Exactly two ports from 1 to 65535 in ascending order (default: [50000, 50100])
 - `pasv_address`: Public IP address to advertise for passive mode connections (optional)
 - `pasv_ip_verify`: Whether to verify data connection IP matches control IP (optional, default: false)
 - `max_connections`: Maximum concurrent connections (default: 10)
@@ -75,7 +79,7 @@ Create a configuration file in JSON format. Example:
 - `tls_cert_file`: Path to TLS certificate file for optional FTPS support (optional)
 - `tls_key_file`: Path to TLS private key file for optional FTPS support (optional)
 
-If TLS certificate and key files are provided, the server will support both FTP and FTPS connections. If not provided, the server will operate in FTP-only mode.
+Supply both TLS paths to enable FTPS alongside FTP. Omit both for FTP-only operation. Supplying just one causes startup to fail.
 
 ### SFTP
 

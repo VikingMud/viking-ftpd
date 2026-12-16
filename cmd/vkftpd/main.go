@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"syscall"
 	"time"
 
@@ -73,15 +72,6 @@ Configuration file must be in JSON format with the following structure:
 			return fmt.Errorf("config file is required (use --config)")
 		}
 
-		// Convert to absolute path if needed
-		if !filepath.IsAbs(cfgFile) {
-			var err error
-			cfgFile, err = filepath.Abs(cfgFile)
-			if err != nil {
-				return fmt.Errorf("failed to get absolute path: %w", err)
-			}
-		}
-
 		// Load configuration
 		var config Config
 		if err := LoadConfig(cfgFile, &config); err != nil {
@@ -120,7 +110,7 @@ Configuration file must be in JSON format with the following structure:
 			HomePattern:    config.HomePattern,
 			TLSCertFile:    config.TLSCertFile,
 			TLSKeyFile:     config.TLSKeyFile,
-			PasvPortRange:  config.PasvPortRange,
+			PasvPortRange:  [2]int(config.PasvPortRange),
 			PasvAddress:    config.PasvAddress,
 			PasvIPVerify:   config.PasvIPVerify,
 			IdleTimeout:    time.Duration(config.IdleTimeout) * time.Second,
