@@ -10,6 +10,32 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestConcurrentClose(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.log")
+	w, err := NewRotatingWriter(path, 5, time.Hour)
+	require.NoError(t, err)
+	_, err = w.Write([]byte("abc"))
+	require.NoError(t, err)
+	file := w.f
+	results := make(chan error, 8)
+	for range cap(results) {
+		go func() { results <- w.Close() }()
+	}
+	for range cap(results) {
+		require.NoError(t, <-results)
+	}
+	require.NoError(t, w.Close())
+	_, err = file.Stat()
+	require.ErrorIs(t, err, os.ErrClosed)
+
+	// A write large enough to trigger rotation must never reopen the log.
+	require.NoError(t, os.Remove(path))
+	n, err := w.Write([]byte("def"))
+	require.ErrorIs(t, err, os.ErrClosed)
+	require.Zero(t, n)
+	require.NoFileExists(t, path)
+}
+
 func TestRapidRotation(t *testing.T) {
 	dir := t.TempDir()
 	synctest.Test(t, func(t *testing.T) {

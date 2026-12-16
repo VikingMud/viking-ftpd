@@ -22,6 +22,8 @@ type RotatingWriter struct {
 	verifyInterval time.Duration
 	stopCh         chan struct{}
 	wg             sync.WaitGroup
+	closeOnce      sync.Once
+	closeErr       error
 }
 
 // NewRotatingWriter creates a new rotating writer that:
@@ -74,6 +76,9 @@ func (w *RotatingWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
+	if w.f == nil {
+		return 0, os.ErrClosed
+	}
 	if w.approxSize > 0 && w.approxSize+int64(len(p)) >= w.maxSize {
 		w.tryRotateLocked()
 	}
@@ -83,16 +88,17 @@ func (w *RotatingWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// Close stops the background verifier and closes the file
+// Close stops the verifier and returns the same result to all callers.
 func (w *RotatingWriter) Close() error {
-	close(w.stopCh)
-	w.wg.Wait()
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.f != nil {
-		return w.f.Close()
-	}
-	return nil
+	w.closeOnce.Do(func() {
+		close(w.stopCh)
+		w.wg.Wait()
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		w.closeErr = w.f.Close()
+		w.f = nil
+	})
+	return w.closeErr
 }
 
 // openForAppendLocked opens the file for appending and initializes state
