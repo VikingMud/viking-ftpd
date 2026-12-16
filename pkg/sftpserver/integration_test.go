@@ -37,10 +37,10 @@ func testHash() string {
 // "alice" (home /players/alice) and the permission tree from testTree.
 func startTestServer(t *testing.T) (*Server, string) {
 	t.Helper()
-	return startTestServerWithLogin(t, nil)
+	return startTestServerOn(t, "127.0.0.1", nil)
 }
 
-func startTestServerWithLogin(t *testing.T, onLogin func(string)) (*Server, string) {
+func startTestServerOn(t *testing.T, host string, onLogin func(string)) (*Server, string) {
 	t.Helper()
 
 	root := t.TempDir()
@@ -61,7 +61,7 @@ func startTestServerWithLogin(t *testing.T, onLogin func(string)) (*Server, stri
 
 	server, err := New(&Config{
 		OnLogin:     onLogin,
-		ListenAddr:  "127.0.0.1",
+		ListenAddr:  host,
 		Port:        0,
 		RootDir:     root,
 		HomePattern: "players/%s",
@@ -150,9 +150,27 @@ func TestKeyExchangeCompatibility(t *testing.T) {
 	}
 }
 
+func TestIPv6Listener(t *testing.T) {
+	probe, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	require.NoError(t, probe.Close())
+	for _, host := range []string{"::1", "[::1]"} {
+		t.Run(host, func(t *testing.T) {
+			_, addr := startTestServerOn(t, host, nil)
+			require.Contains(t, addr, "[::1]:")
+			_, client := dialSFTP(t, addr)
+			wd, err := client.Getwd()
+			require.NoError(t, err)
+			require.Equal(t, "/players/alice", wd)
+		})
+	}
+}
+
 func TestAuthentication(t *testing.T) {
 	logins := make(chan string, 8)
-	server, addr := startTestServerWithLogin(t, func(user string) { logins <- user })
+	server, addr := startTestServerOn(t, "127.0.0.1", func(user string) { logins <- user })
 	checkLogin := func(t *testing.T) {
 		t.Helper()
 		select {

@@ -7,6 +7,8 @@ import (
 	"io"
 	"net"
 	"os"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -128,7 +130,12 @@ func (s *Server) passwordCallback(conn ssh.ConnMetadata, pass []byte) (*ssh.Perm
 // ListenAndServe starts the server and blocks until Stop is called or the
 // listener fails.
 func (s *Server) ListenAndServe() error {
-	addr := fmt.Sprintf("%s:%d", s.config.ListenAddr, s.config.Port)
+	host := s.config.ListenAddr
+	// Older configurations may already include IPv6 brackets.
+	if strings.Contains(host, ":") && strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	addr := net.JoinHostPort(host, strconv.Itoa(s.config.Port))
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("listening on %s: %w", addr, err)
