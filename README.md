@@ -103,7 +103,7 @@ Notes:
 
 Authentication reads the character file directly. After a successful login, the next permission check reloads that character’s level. In existing sessions, promotions and demotions can take up to `character_cache_time` seconds to affect new permission checks. Earlier versions accepted this setting but read the character file on every check.
 
-When logs exceed `max_log_size`, they are automatically rotated to timestamped archives in an `old/` subdirectory with format `<basename>.YYYYMMDD-HHMMSS`. The daemon also periodically verifies log files exist and recreates them if externally moved or deleted.
+When logs exceed `max_log_size`, they are automatically rotated to timestamped archives in an `old/` subdirectory with format `<basename>.YYYYMMDD-HHMMSS`. Additional rotations in the same second use suffixes such as `.1` and `.2`. If archiving fails, the daemon reports the error on stderr and continues appending to the open file while it retries. The daemon also periodically verifies log files exist and recreates them if externally moved or deleted.
 
 ### Status Monitoring
 - `status_dir`: Directory for status files (optional). When configured, writes three monitoring files: `last_start` (startup info), `running` (live metrics updated every 10s), and `last_stop` (shutdown reason). The MUD can detect crashes by checking if `running` is stale (>60s old) without a corresponding `last_stop` update.

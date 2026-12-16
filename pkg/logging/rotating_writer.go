@@ -18,6 +18,7 @@ type RotatingWriter struct {
 	base           string
 	maxSize        int64
 	approxSize     int64
+	rotationFailed bool
 	verifyInterval time.Duration
 	stopCh         chan struct{}
 	wg             sync.WaitGroup
@@ -44,9 +45,7 @@ func NewRotatingWriter(path string, maxSize int64, verifyInterval time.Duration)
 
 	// If existing file already exceeds max, rotate now so we start clean
 	if w.approxSize >= w.maxSize {
-		if err := w.rotateLocked(); err != nil {
-			return nil, err
-		}
+		w.tryRotateLocked()
 	}
 
 	// Start background verifier goroutine
@@ -75,11 +74,8 @@ func (w *RotatingWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	// Size-based rotation uses internal counter
-	if w.approxSize+int64(len(p)) >= w.maxSize {
-		if err := w.rotateLocked(); err != nil {
-			return 0, err
-		}
+	if w.approxSize > 0 && w.approxSize+int64(len(p)) >= w.maxSize {
+		w.tryRotateLocked()
 	}
 
 	n, err := w.f.Write(p)
@@ -119,64 +115,86 @@ func (w *RotatingWriter) openForAppendLocked() error {
 		return fmt.Errorf("stat log file: %w", err)
 	}
 
+	// Keep the previous descriptor writable until its replacement is ready.
+	if w.f != nil {
+		_ = w.f.Close()
+	}
 	w.f = f
 	w.approxSize = fi.Size()
 	return nil
 }
 
-// rotateLocked rotates the current log file to an archive with timestamp
-// Format: old/<basename>.YYYYMMDD-HHMMSS (matching MUD's log rotation)
+// tryRotateLocked keeps logging on the open descriptor if archiving fails.
+// Report once per failure streak without calling back into the logger.
+func (w *RotatingWriter) tryRotateLocked() {
+	err := w.rotateLocked()
+	if err != nil && !w.rotationFailed {
+		fmt.Fprintf(os.Stderr, "log rotation failed for %s: %v\n", w.path, err)
+	}
+	w.rotationFailed = err != nil
+}
+
 func (w *RotatingWriter) rotateLocked() error {
-	// Close current file
-	if w.f != nil {
-		_ = w.f.Close()
-		w.f = nil
+	// An external move may have happened since the last verification.
+	same, err := sameFileAsPath(w.f, w.path)
+	if os.IsNotExist(err) || (err == nil && !same) {
+		return w.openForAppendLocked()
+	}
+	if err != nil {
+		return err
 	}
 
-	// Create old/ directory next to the log file
 	oldDir := filepath.Join(w.dir, "old")
 	if err := os.MkdirAll(oldDir, 0755); err != nil {
 		return fmt.Errorf("creating old/ directory: %w", err)
 	}
 
-	// Generate timestamped archive name: <basename>.YYYYMMDD-HHMMSS
-	timestamp := time.Now().Format("20060102-150405")
-	archiveName := fmt.Sprintf("%s.%s", w.base, timestamp)
-	archivePath := filepath.Join(oldDir, archiveName)
-
-	// Move current log to archive (best effort, file might not exist)
-	_ = os.Rename(w.path, archivePath)
-
-	// Create fresh log file
-	f, err := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
-	if err != nil {
-		return fmt.Errorf("creating new log file: %w", err)
+	base := filepath.Join(oldDir, w.base+"."+time.Now().Format("20060102-150405"))
+	if err := archiveLog(w.path, base); err != nil {
+		return err
 	}
+	return w.openForAppendLocked()
+}
 
-	w.f = f
-	w.approxSize = 0
-	return nil
+// archiveLog reserves a unique destination before rename, which can otherwise
+// replace a previous archive on Unix. Keep the MUD timestamp for the first one.
+func archiveLog(path, base string) error {
+	dest := base
+	for i := 1; ; i++ {
+		file, err := os.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if os.IsExist(err) {
+			dest = fmt.Sprintf("%s.%d", base, i)
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if err := file.Close(); err != nil {
+			_ = os.Remove(dest)
+			return err
+		}
+		if err := os.Rename(path, dest); err != nil {
+			_ = os.Remove(dest)
+			return err
+		}
+		return nil
+	}
 }
 
 // verifyLocked checks if the open file descriptor still points to the expected path
 // and corrects size drift from external modifications
 func (w *RotatingWriter) verifyLocked() error {
-	// If file is closed, reopen
-	if w.f == nil {
-		return w.openForAppendLocked()
-	}
-
 	// Check if our open fd still points to the path
 	same, err := sameFileAsPath(w.f, w.path)
 	if err != nil || !same {
 		// Path missing, unreadable, or points to different file
-		return w.reopenLocked()
+		return w.openForAppendLocked()
 	}
 
 	// Correct size drift from external modifications
 	fiOpen, err := w.f.Stat()
 	if err != nil {
-		return w.reopenLocked()
+		return w.openForAppendLocked()
 	}
 
 	realSize := fiOpen.Size()
@@ -186,15 +204,6 @@ func (w *RotatingWriter) verifyLocked() error {
 	}
 
 	return nil
-}
-
-// reopenLocked closes and reopens the file
-func (w *RotatingWriter) reopenLocked() error {
-	if w.f != nil {
-		_ = w.f.Close()
-		w.f = nil
-	}
-	return w.openForAppendLocked()
 }
 
 // sameFileAsPath compares identity of the open fd vs the current path target.
