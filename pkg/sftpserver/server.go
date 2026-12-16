@@ -40,6 +40,9 @@ type Config struct {
 	HostKeyFile    string        // Path to the SSH host key (generated if missing)
 	IdleTimeout    time.Duration // Connection idle timeout (0 = none)
 	MaxConnections int           // Maximum concurrent connections (0 = unlimited)
+
+	// OnLogin runs after successful authentication, before the session starts.
+	OnLogin func(username string)
 }
 
 // Server is an SFTP server that enforces the same authentication,
@@ -262,6 +265,9 @@ func (s *Server) handleConn(conn net.Conn) {
 	}
 	tconn.activate()
 	defer sconn.Close()
+	if onLogin := s.config.OnLogin; onLogin != nil {
+		onLogin(sconn.User())
+	}
 
 	// Public-key logins are logged here rather than in the auth callback:
 	// the callback fires before (and without) signature verification, so

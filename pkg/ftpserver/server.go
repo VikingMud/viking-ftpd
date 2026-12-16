@@ -41,6 +41,9 @@ type Config struct {
 	// Listener, if set, is used instead of binding ListenAddr:Port. Useful for
 	// socket activation and tests that need an already-bound ephemeral port.
 	Listener net.Listener
+
+	// OnLogin runs after successful authentication, before the session starts.
+	OnLogin func(username string)
 }
 
 // Server wraps the FTP server with our custom auth
@@ -167,6 +170,10 @@ func (d *ftpDriver) AuthUser(cc ftpserverlib.ClientContext, user, pass string) (
 	if err != nil {
 		logging.Access.LogAuth("login", user, "failed", "error", err, "client_ip", cc.RemoteAddr().String())
 		return nil, fmt.Errorf("authentication failed")
+	}
+
+	if onLogin := d.server.config.OnLogin; onLogin != nil {
+		onLogin(user)
 	}
 
 	// Start the session in the user's home directory (or root if absent).

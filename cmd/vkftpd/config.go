@@ -3,8 +3,10 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 // Config holds the FTP server configuration
@@ -57,6 +59,9 @@ func LoadConfig(path string, config *Config) error {
 		return fmt.Errorf("reading config file: %w", err)
 	}
 
+	// Default before decoding so explicit zero disables either cache.
+	config.CharacterCacheTime = 60
+	config.AccessCacheTime = 60
 	if err := json.Unmarshal(data, config); err != nil {
 		return fmt.Errorf("parsing config file: %w", err)
 	}
@@ -122,11 +127,11 @@ func LoadConfig(path string, config *Config) error {
 	if config.IdleTimeout == 0 {
 		config.IdleTimeout = 300 // 5 minutes
 	}
-	if config.CharacterCacheTime == 0 {
-		config.CharacterCacheTime = 60 // 1 minute
+	if config.CharacterCacheTime < 0 || int64(config.CharacterCacheTime) > math.MaxInt64/int64(time.Second) {
+		return fmt.Errorf("character_cache_time must be a nonnegative duration in seconds")
 	}
-	if config.AccessCacheTime == 0 {
-		config.AccessCacheTime = 60 // 1 minute
+	if config.AccessCacheTime < 0 || int64(config.AccessCacheTime) > math.MaxInt64/int64(time.Second) {
+		return fmt.Errorf("access_cache_time must be a nonnegative duration in seconds")
 	}
 	if config.MaxLogSize == 0 {
 		config.MaxLogSize = 1000000 // 1 MB, matching MUD's MAX_LOG_SIZE

@@ -109,7 +109,8 @@ Configuration file must be in JSON format with the following structure:
 
 		// Create authorizer for permission checks
 		accessSource := authorization.NewAccessFileSource(config.AccessFilePath)
-		authorizer := authorization.NewAuthorizer(accessSource, charSource, time.Duration(config.AccessCacheTime)*time.Second)
+		characters := users.NewCharacterCache(charSource, time.Duration(config.CharacterCacheTime)*time.Second)
+		authorizer := authorization.NewAuthorizer(accessSource, characters, time.Duration(config.AccessCacheTime)*time.Second)
 
 		// Create and start FTP server
 		server, err := ftpserver.New(&ftpserver.Config{
@@ -124,6 +125,7 @@ Configuration file must be in JSON format with the following structure:
 			PasvIPVerify:   config.PasvIPVerify,
 			IdleTimeout:    time.Duration(config.IdleTimeout) * time.Second,
 			MaxConnections: config.MaxConnections,
+			OnLogin:        characters.Invalidate,
 		}, authorizer, authenticator, version)
 		if err != nil {
 			return fmt.Errorf("failed to create FTP server: %w", err)
@@ -140,6 +142,7 @@ Configuration file must be in JSON format with the following structure:
 				HostKeyFile:    config.SSHHostKeyFile,
 				IdleTimeout:    time.Duration(config.IdleTimeout) * time.Second,
 				MaxConnections: config.MaxConnections,
+				OnLogin:        characters.Invalidate,
 			}, authorizer, authenticator, charSource, version)
 			if err != nil {
 				return fmt.Errorf("failed to create SFTP server: %w", err)

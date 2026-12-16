@@ -50,7 +50,7 @@ func newTestFS(t *testing.T) (*FS, string) {
 
 	charSource := users.NewMemorySource()
 	charSource.AddUser(&users.User{Username: "alice", Level: users.WIZARD})
-	authorizer := authorization.NewAuthorizer(&stubAccessSource{testTree()}, charSource, time.Minute)
+	authorizer := authorization.NewAuthorizer(&stubAccessSource{testTree()}, users.NewCharacterCache(charSource, time.Minute), time.Minute)
 
 	return New(root, "alice", authorizer, "test"), root
 }

@@ -35,6 +35,11 @@ func testHash() string {
 // (home /players/alice) and the testTree permission set, and returns its addr.
 func startTestFTP(t *testing.T) (*Server, string) {
 	t.Helper()
+	return startTestFTPWithLogin(t, nil)
+}
+
+func startTestFTPWithLogin(t *testing.T, onLogin func(string)) (*Server, string) {
+	t.Helper()
 
 	root := t.TempDir()
 	require.NoError(t, os.MkdirAll(filepath.Join(root, "private"), 0755))
@@ -46,7 +51,11 @@ func startTestFTP(t *testing.T) (*Server, string) {
 	charSource.AddUser(&users.User{Username: "alice", PasswordHash: testHash(), Level: users.WIZARD})
 
 	authenticator := authentication.NewAuthenticator(charSource, authentication.NewVerifier())
-	authorizer := authorization.NewAuthorizer(&stubAccessSource{testTree()}, charSource, time.Minute)
+	cache := users.NewCharacterCache(charSource, time.Minute)
+	authorizer := authorization.NewAuthorizer(&stubAccessSource{testTree()}, cache, time.Minute)
+	if onLogin == nil {
+		onLogin = cache.Invalidate
+	}
 
 	// Bind the listener here so the test knows the ephemeral address without
 	// racing ftpserverlib's internal listener field.
@@ -55,6 +64,7 @@ func startTestFTP(t *testing.T) (*Server, string) {
 	addr := listener.Addr().String()
 
 	server, err := New(&Config{
+		OnLogin:       onLogin,
 		RootDir:       root,
 		HomePattern:   "players/%s",
 		PasvPortRange: [2]int{0, 0}, // let the OS pick passive ports
@@ -83,12 +93,19 @@ func dial(t *testing.T, addr, user, password string) *goftp.Client {
 }
 
 func TestFTPAuthentication(t *testing.T) {
-	_, addr := startTestFTP(t)
+	logins := make(chan string, 8)
+	_, addr := startTestFTPWithLogin(t, func(user string) { logins <- user })
 
 	t.Run("valid login", func(t *testing.T) {
 		client := dial(t, addr, "alice", testPassword)
 		_, err := client.ReadDir("/")
 		require.NoError(t, err)
+		select {
+		case user := <-logins:
+			require.Equal(t, "alice", user)
+		default:
+			t.Fatal("successful FTP login did not invoke OnLogin")
+		}
 	})
 
 	t.Run("wrong password", func(t *testing.T) {
@@ -103,6 +120,7 @@ func TestFTPAuthentication(t *testing.T) {
 		_, err := client.ReadDir("/")
 		assert.Error(t, err)
 	})
+	require.Empty(t, logins, "failed FTP logins must not invoke OnLogin")
 }
 
 func TestFTPStartsInHomeDirectory(t *testing.T) {

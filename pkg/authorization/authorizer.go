@@ -11,12 +11,17 @@ import (
 	"github.com/mmcdole/viking-ftpd/pkg/users"
 )
 
+// CharacterSource supplies character metadata for implicit group membership.
+type CharacterSource interface {
+	Character(string) (users.Character, error)
+}
+
 // Authorizer resolves per-path permissions against the MUD's access map,
 // mirroring the MUD's own resolver (resources/access.c: _get_access / eval_map).
 // The access map is cached and refreshed on a TTL.
 type Authorizer struct {
 	source        AccessSource
-	characterData users.Source
+	characterData CharacterSource
 	cacheDuration time.Duration
 
 	mu          sync.RWMutex
@@ -25,7 +30,7 @@ type Authorizer struct {
 }
 
 // NewAuthorizer creates a new Authorizer instance
-func NewAuthorizer(source AccessSource, characterData users.Source, cacheDuration time.Duration) *Authorizer {
+func NewAuthorizer(source AccessSource, characterData CharacterSource, cacheDuration time.Duration) *Authorizer {
 	return &Authorizer{
 		source:        source,
 		characterData: characterData,
@@ -199,7 +204,7 @@ func evalMap(part string, cur []map[string]interface{}, idx, dfl int, final bool
 func (a *Authorizer) resolveGroups(accessMap map[string]interface{}, username string) []string {
 	groups := explicitGroups(accessMap, username)
 
-	if user, err := a.characterData.LoadUser(username); err == nil {
+	if user, err := a.characterData.Character(username); err == nil {
 		if _, ok := accessMap[GroupArchFull].(map[string]interface{}); ok && user.Level >= users.ARCHWIZARD {
 			groups = append(groups, GroupArchFull)
 		} else if _, ok := accessMap[GroupArchJunior].(map[string]interface{}); ok &&

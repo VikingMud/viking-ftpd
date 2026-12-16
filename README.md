@@ -93,13 +93,15 @@ Notes:
 - If the host key file does not exist, an ed25519 key is generated on first start. A corrupt or group/world-accessible key file is a startup error, and the key is never silently regenerated.
 
 ### Caching and Logging
-- `character_cache_time`: How long to cache character data in seconds (default: 60)
-- `access_cache_time`: How long to cache access.o data in seconds (default: 60)
+- `character_cache_time` sets how many seconds to cache character levels for implicit group membership (default 60, zero disables caching).
+- `access_cache_time` sets how many seconds to cache the parsed `access.o` map (default 60, zero disables caching).
 - `access_log_path`: Path to access log file (optional)
 - `app_log_path`: Path to application log file (optional)
 - `log_level`: Log level (debug, info, warn, error, panic) (default: info)
 - `max_log_size`: Maximum log file size in bytes before rotation (default: 1000000 / 1MB)
 - `log_verify_interval`: Seconds between file verification checks to detect external moves (default: 45)
+
+Authentication reads the character file directly. After a successful login, the next permission check reloads that character’s level. In existing sessions, promotions and demotions can take up to `character_cache_time` seconds to affect new permission checks. Earlier versions accepted this setting but read the character file on every check.
 
 When logs exceed `max_log_size`, they are automatically rotated to timestamped archives in an `old/` subdirectory with format `<basename>.YYYYMMDD-HHMMSS`. The daemon also periodically verifies log files exist and recreates them if externally moved or deleted.
 
