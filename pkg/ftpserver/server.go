@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"time"
 
 	ftpserverlib "github.com/fclairamb/ftpserverlib"
@@ -54,6 +55,13 @@ type Server struct {
 	server        *ftpserverlib.FtpServer
 	version       string
 
+	mu       sync.Mutex
+	listener net.Listener
+	stopping bool
+	sockets  map[net.Conn]struct{}
+	pending  map[net.Listener]struct{}
+	clients  sync.WaitGroup
+
 	status.ConnMetrics
 }
 
@@ -69,6 +77,9 @@ func New(config *Config, authorizer vfs.Authorizer, authenticator Authenticator,
 		authorizer:    authorizer,
 		authenticator: authenticator,
 		version:       version,
+		listener:      config.Listener,
+		sockets:       make(map[net.Conn]struct{}),
+		pending:       make(map[net.Listener]struct{}),
 	}
 	s.SetStartTime(time.Now())
 
@@ -83,12 +94,99 @@ func New(config *Config, authorizer vfs.Authorizer, authenticator Authenticator,
 
 // ListenAndServe starts the server
 func (s *Server) ListenAndServe() error {
+	s.mu.Lock()
+	if s.stopping {
+		s.mu.Unlock()
+		return nil
+	}
+	if s.listener == nil {
+		addr := net.JoinHostPort(s.config.ListenAddr, strconv.Itoa(s.config.Port))
+		l, err := net.Listen("tcp", addr)
+		if err != nil {
+			s.mu.Unlock()
+			return err
+		}
+		s.listener = l
+	}
+	s.mu.Unlock()
 	return s.server.ListenAndServe()
 }
 
-// Stop stops the server
+// Stop interrupts control connections, data transfers and passive accepts.
+// Closing the raw sockets also unblocks TLS handshakes.
 func (s *Server) Stop() error {
-	return s.server.Stop()
+	s.mu.Lock()
+	s.stopping = true
+	listener := s.listener
+	for l := range s.pending {
+		_ = l.Close()
+	}
+	for conn := range s.sockets {
+		_ = conn.Close()
+	}
+	s.mu.Unlock()
+
+	var err error
+	if listener != nil {
+		err = listener.Close()
+		if errors.Is(err, net.ErrClosed) {
+			err = nil
+		}
+	}
+	s.clients.Wait()
+	return err
+}
+
+// ftpserverlib closes its own passive listener directly. Track it only while
+// Accept is blocked so unused listeners aren't retained after a session ends.
+type trackedListener struct {
+	net.Listener
+	server  *Server
+	passive bool
+}
+
+func (l *trackedListener) Accept() (net.Conn, error) {
+	s := l.server
+	if l.passive {
+		s.mu.Lock()
+		if s.stopping {
+			s.mu.Unlock()
+			return nil, net.ErrClosed
+		}
+		s.pending[l.Listener] = struct{}{}
+		s.mu.Unlock()
+	}
+	conn, err := l.Listener.Accept()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.pending, l.Listener)
+	if err != nil {
+		return nil, err
+	}
+	if s.stopping {
+		_ = conn.Close()
+		return nil, &net.OpError{Op: "accept", Net: "tcp", Err: net.ErrClosed}
+	}
+	s.sockets[conn] = struct{}{}
+	s.clients.Add(1)
+	return &trackedConn{Conn: conn, server: s}, nil
+}
+
+type trackedConn struct {
+	net.Conn
+	server *Server
+}
+
+func (c *trackedConn) Close() error {
+	err := c.Conn.Close()
+	s := c.server
+	s.mu.Lock()
+	if _, ok := s.sockets[c.Conn]; ok {
+		delete(s.sockets, c.Conn)
+		s.clients.Done()
+	}
+	s.mu.Unlock()
+	return err
 }
 
 // Connection metrics (GetActiveConnections, GetTotalConnections,
@@ -114,9 +212,12 @@ func (d *ftpDriver) GetSettings() (*ftpserverlib.Settings, error) {
 		DisableActiveMode: true,
 		// ftpserverlib expects whole seconds.
 		IdleTimeout: int(d.server.config.IdleTimeout / time.Second),
-		Listener:    d.server.config.Listener,
+		Listener:    d.server.listener,
 	}
 
+	if settings.Listener != nil {
+		settings.Listener = &trackedListener{Listener: settings.Listener, server: d.server}
+	}
 	if d.server.config.PasvAddress != "" {
 		settings.PublicHost = d.server.config.PasvAddress
 	}
@@ -128,6 +229,11 @@ func (d *ftpDriver) GetSettings() (*ftpserverlib.Settings, error) {
 	}
 
 	return settings, nil
+}
+
+// WrapPassiveListener tracks data sockets before ftpserverlib applies TLS.
+func (d *ftpDriver) WrapPassiveListener(l net.Listener) (net.Listener, error) {
+	return &trackedListener{Listener: l, server: d.server, passive: true}, nil
 }
 
 // ClientConnected is called when a client connects

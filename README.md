@@ -109,6 +109,10 @@ Authentication reads the character file directly. After a successful login, the 
 
 When logs exceed `max_log_size`, they are automatically rotated to timestamped archives in an `old/` subdirectory with format `<basename>.YYYYMMDD-HHMMSS`. Additional rotations in the same second use suffixes such as `.1` and `.2`. If archiving fails, the daemon reports the error on stderr and continues appending to the open file while it retries. The daemon also periodically verifies log files exist and recreates them if externally moved or deleted.
 
+### Shutdown
+
+`SIGTERM` and `SIGINT` immediately disconnect FTP, FTPS, and SFTP clients. An interrupted upload can leave a partial destination file. The daemon writes `last_stop` after both servers stop. If cleanup stalls for five seconds, it records `shutdown_timeout` and exits with an error.
+
 ### Status Monitoring
 - `status_dir`: Directory for status files (optional). When configured, writes three monitoring files: `last_start` (startup info), `running` (live metrics updated every 10s), and `last_stop` (shutdown reason). The MUD can detect crashes by checking if `running` is stale (>60s old) without a corresponding `last_stop` update.
 

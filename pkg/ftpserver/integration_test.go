@@ -5,8 +5,10 @@ import (
 	"encoding/base64"
 	"fmt"
 	"net"
+	"net/textproto"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -219,4 +221,70 @@ func TestFTPConnectionMetrics(t *testing.T) {
 	assert.Eventually(t, func() bool {
 		return server.GetTotalConnections() >= 1
 	}, 2*time.Second, 10*time.Millisecond)
+}
+
+func TestStopInterruptsFTP(t *testing.T) {
+	for _, mode := range []string{"idle", "pending data connection", "upload"} {
+		t.Run(mode, func(t *testing.T) {
+			server, addr := startTestFTP(t)
+			conn, err := net.DialTimeout("tcp", addr, time.Second)
+			require.NoError(t, err)
+			defer conn.Close()
+			require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
+			control := textproto.NewConn(conn)
+			_, _, err = control.ReadResponse(220)
+			require.NoError(t, err)
+			var data net.Conn
+			if mode != "idle" {
+				command := func(code int, cmd string) string {
+					t.Helper()
+					require.NoError(t, control.PrintfLine("%s", cmd))
+					_, msg, err := control.ReadResponse(code)
+					require.NoError(t, err)
+					return msg
+				}
+				command(331, "USER alice")
+				command(230, "PASS "+testPassword)
+				msg := command(229, "EPSV")
+				_, rest, ok := strings.Cut(msg, "(|||")
+				require.True(t, ok)
+				port, _, ok := strings.Cut(rest, "|")
+				require.True(t, ok)
+				if mode == "upload" {
+					data, err = net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", port), time.Second)
+					require.NoError(t, err)
+					defer data.Close()
+					command(150, "STOR partial.txt")
+					_, err = data.Write([]byte("partial"))
+					require.NoError(t, err)
+				} else {
+					require.NoError(t, control.PrintfLine("STOR partial.txt"))
+					require.Eventually(t, func() bool {
+						server.mu.Lock()
+						defer server.mu.Unlock()
+						return len(server.pending) > 0
+					}, 2*time.Second, 5*time.Millisecond)
+				}
+			}
+
+			done := make(chan error, 1)
+			go func() { done <- server.Stop() }()
+			select {
+			case err := <-done:
+				require.NoError(t, err)
+			case <-time.After(time.Second):
+				t.Fatal("Stop waited for the FTP client")
+			}
+			require.Zero(t, server.GetActiveConnections())
+			for _, c := range []net.Conn{conn, data} {
+				if c == nil {
+					continue
+				}
+				require.NoError(t, c.SetReadDeadline(time.Now().Add(time.Second)))
+				_, err := c.Read(make([]byte, 1))
+				require.Error(t, err)
+				require.False(t, os.IsTimeout(err))
+			}
+		})
+	}
 }
