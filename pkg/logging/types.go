@@ -1,6 +1,7 @@
 package logging
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -63,7 +64,7 @@ func Initialize(accessLogPath, appLogPath string, level LogLevel, maxSize int64,
 	// Initialize application logger
 	newApp, err := NewAppLogger(appLogPath, level, maxSize, verifyInterval)
 	if err != nil {
-		return fmt.Errorf("failed to initialize app logger: %w", err)
+		return errors.Join(fmt.Errorf("failed to initialize app logger: %w", err), newAccess.Close())
 	}
 
 	// Close old loggers if they exist

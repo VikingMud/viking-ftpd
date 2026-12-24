@@ -28,7 +28,7 @@ func loadRealAuthorizer(t *testing.T, testUsers map[string]int) *Authorizer {
 	for name, level := range testUsers {
 		usrc.AddUser(&users.User{Username: name, Level: level, PasswordHash: "x"})
 	}
-	auth := NewAuthorizer(&mockAccessSource{tree: res.Object}, usrc, time.Hour)
+	auth := NewAuthorizer(&mockAccessSource{tree: res.Object}, users.NewCharacterCache(usrc, 0), time.Hour)
 	if err := auth.refreshCache(); err != nil {
 		t.Fatalf("refresh: %v", err)
 	}

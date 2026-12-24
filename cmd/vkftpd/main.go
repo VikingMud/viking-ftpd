@@ -1,11 +1,10 @@
 package main
 
 import (
-	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"syscall"
 	"time"
 
@@ -73,15 +72,6 @@ Configuration file must be in JSON format with the following structure:
 			return fmt.Errorf("config file is required (use --config)")
 		}
 
-		// Convert to absolute path if needed
-		if !filepath.IsAbs(cfgFile) {
-			var err error
-			cfgFile, err = filepath.Abs(cfgFile)
-			if err != nil {
-				return fmt.Errorf("failed to get absolute path: %w", err)
-			}
-		}
-
 		// Load configuration
 		var config Config
 		if err := LoadConfig(cfgFile, &config); err != nil {
@@ -109,7 +99,8 @@ Configuration file must be in JSON format with the following structure:
 
 		// Create authorizer for permission checks
 		accessSource := authorization.NewAccessFileSource(config.AccessFilePath)
-		authorizer := authorization.NewAuthorizer(accessSource, charSource, time.Duration(config.AccessCacheTime)*time.Second)
+		characters := users.NewCharacterCache(charSource, time.Duration(config.CharacterCacheTime)*time.Second)
+		authorizer := authorization.NewAuthorizer(accessSource, characters, time.Duration(config.AccessCacheTime)*time.Second)
 
 		// Create and start FTP server
 		server, err := ftpserver.New(&ftpserver.Config{
@@ -119,11 +110,12 @@ Configuration file must be in JSON format with the following structure:
 			HomePattern:    config.HomePattern,
 			TLSCertFile:    config.TLSCertFile,
 			TLSKeyFile:     config.TLSKeyFile,
-			PasvPortRange:  config.PasvPortRange,
+			PasvPortRange:  [2]int(config.PasvPortRange),
 			PasvAddress:    config.PasvAddress,
 			PasvIPVerify:   config.PasvIPVerify,
 			IdleTimeout:    time.Duration(config.IdleTimeout) * time.Second,
 			MaxConnections: config.MaxConnections,
+			OnLogin:        characters.Invalidate,
 		}, authorizer, authenticator, version)
 		if err != nil {
 			return fmt.Errorf("failed to create FTP server: %w", err)
@@ -140,6 +132,7 @@ Configuration file must be in JSON format with the following structure:
 				HostKeyFile:    config.SSHHostKeyFile,
 				IdleTimeout:    time.Duration(config.IdleTimeout) * time.Second,
 				MaxConnections: config.MaxConnections,
+				OnLogin:        characters.Invalidate,
 			}, authorizer, authenticator, charSource, version)
 			if err != nil {
 				return fmt.Errorf("failed to create SFTP server: %w", err)
@@ -176,88 +169,70 @@ Configuration file must be in JSON format with the following structure:
 			logging.App.Info("Starting VikingMUD FTP Server", "version", version, "listen_addr", config.ListenAddr, "port", config.Port)
 		}
 
-		// Set up signal handling for graceful shutdown
-		sigChan := make(chan os.Signal, 1)
-		signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
-
-		// stopServers stops both servers, logging any errors
-		stopServers := func() error {
-			var stopErr error
-			if err := server.Stop(); err != nil {
-				logging.App.Error("Error stopping FTP server", "error", err)
-				stopErr = err
-			}
-			if sftpServer != nil {
-				if err := sftpServer.Stop(); err != nil {
-					logging.App.Error("Error stopping SFTP server", "error", err)
-					if stopErr == nil {
-						stopErr = err
-					}
-				}
-			}
-			return stopErr
-		}
-
-		// Start servers in goroutines
-		serverErr := make(chan error, 2)
-		go func() {
-			serverErr <- server.ListenAndServe()
-		}()
+		servers := []fileServer{server}
 		if sftpServer != nil {
-			go func() {
-				serverErr <- sftpServer.ListenAndServe()
-			}()
+			servers = append(servers, sftpServer)
 		}
 
-		// Wait for signal or server error
-		select {
-		case err := <-serverErr:
-			if statusWriter != nil {
-				reason := "server_stopped"
-				if err != nil {
-					reason = "server_error"
-				}
-				statusWriter.Shutdown(reason)
-			}
+		signals := make(chan os.Signal, 1)
+		signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
+		defer signal.Stop(signals)
 
-			// One server failed or stopped; bring the other down too
-			stopServers()
-
-			if err != nil {
-				logging.App.Error("Server error", "error", err)
-				return fmt.Errorf("server error: %w", err)
-			}
-
-		case sig := <-sigChan:
-			logging.App.Info("Received signal, shutting down gracefully", "signal", sig)
-
-			if statusWriter != nil {
-				statusWriter.Shutdown(fmt.Sprintf("signal_%s", sig))
-			}
-
-			// Create a context with timeout for graceful shutdown
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-
-			// Stop accepting new connections and wait for existing ones
-			if err := stopServers(); err != nil {
-				return fmt.Errorf("error stopping server: %w", err)
-			}
-
-			// Wait a bit for connections to clean up
-			select {
-			case <-ctx.Done():
-				logging.App.Warn("Shutdown timeout exceeded, forcing exit")
-			case <-time.After(2 * time.Second):
-				logging.App.Info("Graceful shutdown complete")
-			}
+		reason, err := runServers(servers, signals)
+		if statusWriter != nil {
+			err = errors.Join(err, statusWriter.Shutdown(reason))
 		}
-
-		return nil
+		return err
 	},
 }
 
 func init() {
 	rootCmd.PersistentFlags().StringVarP(&cfgFile, "config", "c", "", "config file path")
 	rootCmd.PersistentFlags().BoolVarP(&showVersion, "version", "v", false, "show version")
+}
+
+type fileServer interface {
+	ListenAndServe() error
+	Stop() error
+}
+
+// runServers closes every server immediately on a signal or listener failure.
+// The timeout only bounds cleanup if a handler gets stuck during shutdown.
+func runServers(servers []fileServer, signals chan os.Signal) (string, error) {
+	results := make(chan error, 2*len(servers))
+	for _, server := range servers {
+		go func() { results <- server.ListenAndServe() }()
+	}
+
+	remaining := 2 * len(servers)
+	reason := "server_stopped"
+	var err error
+	select {
+	case sig := <-signals:
+		signal.Stop(signals)
+		reason = "signal_" + sig.String()
+		logging.App.Info("Stopping servers", "signal", sig)
+	case err = <-results:
+		remaining--
+		if err != nil {
+			reason = "server_error"
+			logging.App.Error("Server error", "error", err)
+		}
+	}
+
+	timeout := time.NewTimer(5 * time.Second)
+	defer timeout.Stop()
+	for _, server := range servers {
+		go func() { results <- server.Stop() }()
+	}
+	for range remaining {
+		select {
+		case result := <-results:
+			err = errors.Join(err, result)
+		case <-timeout.C:
+			logging.App.Error("Server shutdown timed out")
+			return "shutdown_timeout", errors.Join(err, errors.New("server shutdown timed out"))
+		}
+	}
+	return reason, err
 }

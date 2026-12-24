@@ -55,7 +55,7 @@ func newTestHandlers(t *testing.T) (*sftpHandlers, string) {
 
 	charSource := users.NewMemorySource()
 	charSource.AddUser(&users.User{Username: "alice", Level: users.WIZARD})
-	authorizer := authorization.NewAuthorizer(&stubAccessSource{testTree()}, charSource, time.Minute)
+	authorizer := authorization.NewAuthorizer(&stubAccessSource{testTree()}, users.NewCharacterCache(charSource, time.Minute), time.Minute)
 
 	return &sftpHandlers{fs: vfs.New(root, "alice", authorizer, "sftp")}, root
 }

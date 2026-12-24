@@ -69,7 +69,7 @@ func newTestClient(t *testing.T, cwd string) (*ftpClient, string) {
 
 	charSource := users.NewMemorySource()
 	charSource.AddUser(&users.User{Username: "alice", Level: users.WIZARD})
-	authorizer := authorization.NewAuthorizer(&stubAccessSource{testTree()}, charSource, time.Minute)
+	authorizer := authorization.NewAuthorizer(&stubAccessSource{testTree()}, users.NewCharacterCache(charSource, time.Minute), time.Minute)
 
 	return &ftpClient{
 		fs: vfs.New(root, "alice", authorizer, "ftp"),

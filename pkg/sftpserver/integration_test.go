@@ -37,6 +37,11 @@ func testHash() string {
 // "alice" (home /players/alice) and the permission tree from testTree.
 func startTestServer(t *testing.T) (*Server, string) {
 	t.Helper()
+	return startTestServerOn(t, "127.0.0.1", nil)
+}
+
+func startTestServerOn(t *testing.T, host string, onLogin func(string)) (*Server, string) {
+	t.Helper()
 
 	root := t.TempDir()
 	require.NoError(t, os.MkdirAll(filepath.Join(root, "private"), 0755))
@@ -48,10 +53,15 @@ func startTestServer(t *testing.T) (*Server, string) {
 	charSource.AddUser(&users.User{Username: "alice", PasswordHash: testHash(), Level: users.WIZARD})
 
 	authenticator := authentication.NewAuthenticator(charSource, authentication.NewVerifier())
-	authorizer := authorization.NewAuthorizer(&stubAccessSource{testTree()}, charSource, time.Minute)
+	cache := users.NewCharacterCache(charSource, time.Minute)
+	authorizer := authorization.NewAuthorizer(&stubAccessSource{testTree()}, cache, time.Minute)
+	if onLogin == nil {
+		onLogin = cache.Invalidate
+	}
 
 	server, err := New(&Config{
-		ListenAddr:  "127.0.0.1",
+		OnLogin:     onLogin,
+		ListenAddr:  host,
 		Port:        0,
 		RootDir:     root,
 		HomePattern: "players/%s",
@@ -140,13 +150,42 @@ func TestKeyExchangeCompatibility(t *testing.T) {
 	}
 }
 
+func TestIPv6Listener(t *testing.T) {
+	probe, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	require.NoError(t, probe.Close())
+	for _, host := range []string{"::1", "[::1]"} {
+		t.Run(host, func(t *testing.T) {
+			_, addr := startTestServerOn(t, host, nil)
+			require.Contains(t, addr, "[::1]:")
+			_, client := dialSFTP(t, addr)
+			wd, err := client.Getwd()
+			require.NoError(t, err)
+			require.Equal(t, "/players/alice", wd)
+		})
+	}
+}
+
 func TestAuthentication(t *testing.T) {
-	_, addr := startTestServer(t)
+	logins := make(chan string, 8)
+	server, addr := startTestServerOn(t, "127.0.0.1", func(user string) { logins <- user })
+	checkLogin := func(t *testing.T) {
+		t.Helper()
+		select {
+		case user := <-logins:
+			require.Equal(t, "alice", user)
+		case <-time.After(5 * time.Second):
+			t.Fatal("successful SSH login did not invoke OnLogin")
+		}
+	}
 
 	t.Run("valid password", func(t *testing.T) {
 		client, err := dialSSH(t, addr, "alice", testPassword)
 		require.NoError(t, err)
-		client.Close()
+		defer client.Close()
+		checkLogin(t)
 	})
 
 	t.Run("wrong password", func(t *testing.T) {
@@ -158,6 +197,20 @@ func TestAuthentication(t *testing.T) {
 		_, err := dialSSH(t, addr, "mallory", "whatever")
 		require.Error(t, err)
 	})
+	t.Run("authorized key", func(t *testing.T) {
+		signer, line := genKey(t)
+		writeAuthorizedKeys(t, server.config.RootDir, "alice", line)
+		client, err := dialSSHKey(t, addr, "alice", signer)
+		require.NoError(t, err)
+		defer client.Close()
+		checkLogin(t)
+	})
+	t.Run("unrecognized key", func(t *testing.T) {
+		signer, _ := genKey(t)
+		_, err := dialSSHKey(t, addr, "alice", signer)
+		require.Error(t, err)
+	})
+	require.Empty(t, logins, "failed SSH logins must not invoke OnLogin")
 }
 
 func TestSessionStartsInHomeDirectory(t *testing.T) {

@@ -4,9 +4,11 @@ import (
 	"reflect"
 	"sort"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/mmcdole/viking-ftpd/pkg/users"
+	"github.com/stretchr/testify/require"
 )
 
 type mockUserSource struct {
@@ -19,12 +21,12 @@ func newMockUserSource() *mockUserSource {
 	}
 }
 
-func (m *mockUserSource) LoadUser(username string) (*users.User, error) {
+func (m *mockUserSource) Character(username string) (users.Character, error) {
 	user, ok := m.users[username]
 	if !ok {
-		return nil, users.ErrUserNotFound
+		return users.Character{}, users.ErrUserNotFound
 	}
-	return user, nil
+	return users.Character{Level: user.Level}, nil
 }
 
 func (m *mockUserSource) addUser(username string, level int) {
@@ -467,4 +469,28 @@ func TestGroupMembership(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCharacterAndAccessCachesExpireIndependently(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		newTree := func(group string) map[string]any {
+			return map[string]any{"access_map": map[string]any{
+				"alice":       map[string]any{"?": []any{group}},
+				GroupArchFull: map[string]any{"*": GrantGrant},
+			}}
+		}
+		source := newMockAccessSource(newTree("first"))
+		characters := users.NewMemorySource()
+		characters.AddUser(&users.User{Username: "alice", Level: users.ARCHWIZARD})
+		cache := users.NewCharacterCache(characters, time.Minute)
+		auth := NewAuthorizer(source, cache, 10*time.Second)
+
+		require.Equal(t, []string{"first", GroupArchFull}, auth.ResolveGroups("alice"))
+		source.tree = newTree("second")
+		characters.RemoveUser("alice") // the next fresh character lookup will fail
+		time.Sleep(10 * time.Second)
+		require.Equal(t, []string{"second", GroupArchFull}, auth.ResolveGroups("alice"))
+		time.Sleep(50 * time.Second)
+		require.Equal(t, []string{"second"}, auth.ResolveGroups("alice"))
+	})
 }

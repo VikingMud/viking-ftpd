@@ -26,7 +26,11 @@ To start the server with your configuration:
 
 ## Configuration
 
-Create a configuration file in JSON format. Example:
+Use a single JSON object. The daemon rejects unknown fields at startup and resolves relative paths from the configuration file’s directory. The FTP root and character directory must already exist, and the access map must be a regular file.
+
+Omit optional settings to use their defaults. Explicit zero disables either cache or SFTP and selects the default for `max_connections` and `idle_timeout`. The FTP port, passive ports, `max_log_size`, and `log_verify_interval` must be positive.
+
+Example configuration
 
 ```json
 {
@@ -59,7 +63,7 @@ Create a configuration file in JSON format. Example:
 ### Network Settings
 - `listen_addr`: Address to listen on (e.g., "0.0.0.0" for all interfaces)
 - `port`: Port to listen on (default: 2121)
-- `pasv_port_range`: Range of ports for passive mode (default: [50000, 50100])
+- `pasv_port_range`: Exactly two ports from 1 to 65535 in ascending order (default: [50000, 50100])
 - `pasv_address`: Public IP address to advertise for passive mode connections (optional)
 - `pasv_ip_verify`: Whether to verify data connection IP matches control IP (optional, default: false)
 - `max_connections`: Maximum concurrent connections (default: 10)
@@ -75,7 +79,7 @@ Create a configuration file in JSON format. Example:
 - `tls_cert_file`: Path to TLS certificate file for optional FTPS support (optional)
 - `tls_key_file`: Path to TLS private key file for optional FTPS support (optional)
 
-If TLS certificate and key files are provided, the server will support both FTP and FTPS connections. If not provided, the server will operate in FTP-only mode.
+Supply both TLS paths to enable FTPS alongside FTP. Omit both for FTP-only operation. Supplying just one causes startup to fail.
 
 ### SFTP
 
@@ -93,15 +97,21 @@ Notes:
 - If the host key file does not exist, an ed25519 key is generated on first start. A corrupt or group/world-accessible key file is a startup error, and the key is never silently regenerated.
 
 ### Caching and Logging
-- `character_cache_time`: How long to cache character data in seconds (default: 60)
-- `access_cache_time`: How long to cache access.o data in seconds (default: 60)
+- `character_cache_time` sets how many seconds to cache character levels for implicit group membership (default 60, zero disables caching).
+- `access_cache_time` sets how many seconds to cache the parsed `access.o` map (default 60, zero disables caching).
 - `access_log_path`: Path to access log file (optional)
 - `app_log_path`: Path to application log file (optional)
 - `log_level`: Log level (debug, info, warn, error, panic) (default: info)
 - `max_log_size`: Maximum log file size in bytes before rotation (default: 1000000 / 1MB)
 - `log_verify_interval`: Seconds between file verification checks to detect external moves (default: 45)
 
-When logs exceed `max_log_size`, they are automatically rotated to timestamped archives in an `old/` subdirectory with format `<basename>.YYYYMMDD-HHMMSS`. The daemon also periodically verifies log files exist and recreates them if externally moved or deleted.
+Authentication reads the character file directly. After a successful login, the next permission check reloads that character’s level. In existing sessions, promotions and demotions can take up to `character_cache_time` seconds to affect new permission checks. Earlier versions accepted this setting but read the character file on every check.
+
+When logs exceed `max_log_size`, they are automatically rotated to timestamped archives in an `old/` subdirectory with format `<basename>.YYYYMMDD-HHMMSS`. Additional rotations in the same second use suffixes such as `.1` and `.2`. If archiving fails, the daemon reports the error on stderr and continues appending to the open file while it retries. The daemon also periodically verifies log files exist and recreates them if externally moved or deleted.
+
+### Shutdown
+
+`SIGTERM` and `SIGINT` immediately disconnect FTP, FTPS, and SFTP clients. An interrupted upload can leave a partial destination file. The daemon writes `last_stop` after both servers stop. If cleanup stalls for five seconds, it records `shutdown_timeout` and exits with an error.
 
 ### Status Monitoring
 - `status_dir`: Directory for status files (optional). When configured, writes three monitoring files: `last_start` (startup info), `running` (live metrics updated every 10s), and `last_stop` (shutdown reason). The MUD can detect crashes by checking if `running` is stale (>60s old) without a corresponding `last_stop` update.
